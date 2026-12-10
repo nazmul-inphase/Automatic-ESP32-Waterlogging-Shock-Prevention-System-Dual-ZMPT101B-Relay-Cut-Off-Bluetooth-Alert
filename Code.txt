@@ -1,0 +1,394 @@
+#include <ZMPT101B.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <string>
+
+// =================================
+// ZMPT101B SENSOR SETTINGS
+// =================================
+
+#define SENSITIVITY 500.0f
+#define HIGH_VOLTAGE_THRESHOLD 8.0f
+#define LOW_VOLTAGE_THRESHOLD 4.0f
+
+ZMPT101B voltageSensor0(34, 50.0); // ZMP1
+ZMPT101B voltageSensor1(35, 50.0); // ZMP2
+
+// =================================
+// OUTPUT & INPUT PINS
+// =================================
+
+const int GREEN_PIN = 18;     // PIN_A: Green LED
+const int RED_PIN = 21;       // PIN_B: Red LED
+const int PIN_C = 23;         // Extra Output Pin
+const int YELLOW_PIN = 19;    // Yellow LED
+const int BUZZER_PIN = 25;    // Buzzer
+
+const int RELAY_PIN = 26;     // Relay Pin
+const int RESET_BTN_PIN = 33; // Push Button Pin (Active LOW)
+
+// Active LOW Relay Logic (LOW turns load/light ON, HIGH cuts power OFF)
+const int RELAY_ON = LOW;
+const int RELAY_OFF = HIGH;
+
+// =================================
+// SAFETY & TRIP VARIABLES
+// =================================
+
+bool isSystemTripped = false;          // Whether power is cut and system is OFF
+bool redTimerActive = false;           // Whether the 5-second timer is running
+unsigned long redStartTime = 0;        // Timestamp when RED state started
+const unsigned long TRIP_DELAY = 5000; // 5 seconds (5000 ms)
+
+// =================================
+// BLUETOOTH UUID
+// =================================
+
+#define SERVICE_UUID \
+"6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+
+#define TX_UUID \
+"6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+
+#define RX_UUID \
+"6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+
+// =================================
+// BLUETOOTH VARIABLES
+// =================================
+
+BLECharacteristic *txCharacteristic;
+
+bool deviceConnected = false;
+volatile bool mobileJustConnected = false;
+
+String receivedCommand = "";
+
+float currentVoltage0 = 0; // ZMP1 Voltage
+float currentVoltage1 = 0; // ZMP2 Voltage
+
+String currentState = "SYSTEM ON";
+String lastReportedState = "";
+
+// =================================
+// BLUETOOTH SERVER CALLBACK
+// =================================
+
+class MyServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *server) {
+    deviceConnected = true;
+    mobileJustConnected = true;
+    Serial.println("Mobile Connected!");
+  }
+
+  void onDisconnect(BLEServer *server) {
+    deviceConnected = false;
+    Serial.println("Mobile Disconnected!");
+    BLEDevice::startAdvertising();
+  }
+};
+
+// =================================
+// RECEIVE MOBILE COMMAND
+// =================================
+
+class MyReceiveCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) {
+    String value = characteristic->getValue();
+    receivedCommand = value;
+    receivedCommand.trim();
+    Serial.println("Received: " + receivedCommand);
+  }
+};
+
+// =================================
+// SEND MOBILE NOTIFICATION
+// =================================
+
+void sendAlert(String message) {
+  if (deviceConnected) {
+    txCharacteristic->setValue(message.c_str());
+    txCharacteristic->notify();
+    Serial.println("Sent: " + message);
+  } else {
+    Serial.println("Mobile not connected!");
+  }
+}
+
+// =================================
+// OUTPUT CONTROL
+// =================================
+
+void setOutputs(int stateGreen, int stateRed, int stateC, int stateYellow = LOW) {
+  digitalWrite(GREEN_PIN, stateGreen);
+  digitalWrite(RED_PIN, stateRed);
+  digitalWrite(PIN_C, stateC);
+  digitalWrite(YELLOW_PIN, stateYellow);
+}
+
+// =================================
+// SYSTEM RESET FUNCTION
+// =================================
+
+void resetSystem() {
+  isSystemTripped = false;
+  redTimerActive = false;
+  
+  digitalWrite(RELAY_PIN, RELAY_ON); // Turn relay back ON (load/light ON)
+  digitalWrite(BUZZER_PIN, LOW);     // Turn buzzer OFF
+  setOutputs(HIGH, LOW, LOW, LOW);   // Turn Green LED back ON
+  
+  currentState = "SYSTEM ON (RESET)";
+  lastReportedState = "";
+  
+  Serial.println("System Reset! Power ON.");
+  sendAlert("System Reset! Power ON.");
+  delay(500); // Short delay for button debounce
+}
+
+// =================================
+// BOTH LOW: 3 SECOND BEEP
+// =================================
+
+void beepBothLow3Sec() {
+  digitalWrite(GREEN_PIN, LOW); // Keep Green LED OFF while Yellow blinks
+  for (int i = 0; i < 6; i++) {
+    if (digitalRead(RESET_BTN_PIN) == LOW) {
+      resetSystem();
+      return;
+    }
+    digitalWrite(YELLOW_PIN, HIGH);
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(250);
+
+    digitalWrite(YELLOW_PIN, LOW);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(250);
+  }
+}
+
+// =================================
+// BLUETOOTH COMMAND PROCESSING
+// =================================
+
+void checkBluetoothCommands() {
+  if (receivedCommand.length() == 0) {
+    return;
+  }
+
+  String command = receivedCommand;
+  receivedCommand = "";
+
+  command.trim();
+  command.toUpperCase();
+
+  if (command == "TEST") {
+    sendAlert("Bluetooth Test Successful!");
+  } 
+  else if (command == "STATUS") {
+    sendAlert(
+      "ZMP1:" + String(currentVoltage0, 1) +
+      "V ZMP2:" + String(currentVoltage1, 1) +
+      "V State:" + currentState
+    );
+  } 
+  else if (command == "RESET") {
+    resetSystem();
+  } 
+  else {
+    sendAlert("Unknown Command!");
+  }
+}
+
+// =================================
+// BLUETOOTH INITIALIZATION
+// =================================
+
+void setupBluetooth() {
+  BLEDevice::init("UAP_Safety_System");
+  BLEDevice::setMTU(185);
+
+  BLEServer *server = BLEDevice::createServer();
+  server->setCallbacks(new MyServerCallbacks());
+
+  BLEService *service = server->createService(SERVICE_UUID);
+
+  txCharacteristic = service->createCharacteristic(
+    TX_UUID,
+    BLECharacteristic::PROPERTY_NOTIFY
+  );
+  txCharacteristic->addDescriptor(new BLE2902());
+
+  BLECharacteristic *rxCharacteristic = service->createCharacteristic(
+    RX_UUID,
+    BLECharacteristic::PROPERTY_WRITE
+  );
+  rxCharacteristic->setCallbacks(new MyReceiveCallbacks());
+
+  service->start();
+
+  BLEAdvertising *advertising = BLEDevice::getAdvertising();
+  advertising->addServiceUUID(SERVICE_UUID);
+  advertising->start();
+
+  Serial.println("Bluetooth Ready!");
+  Serial.println("Device: UAP_Safety_System");
+}
+
+// =================================
+// SETUP (Starts in ON state)
+// =================================
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(GREEN_PIN, OUTPUT);
+  pinMode(RED_PIN, OUTPUT);
+  pinMode(PIN_C, OUTPUT);
+  pinMode(YELLOW_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(RESET_BTN_PIN, INPUT_PULLUP); // Reads LOW when pressed
+
+  // Turn Relay ON (load/light ON) and Green LED ON at startup
+  digitalWrite(RELAY_PIN, RELAY_ON);
+  digitalWrite(BUZZER_PIN, LOW);
+  setOutputs(HIGH, LOW, LOW, LOW);
+
+  voltageSensor0.setSensitivity(SENSITIVITY);
+  voltageSensor1.setSensitivity(SENSITIVITY);
+
+  setupBluetooth();
+
+  Serial.println("UAP Safety System Started & ON!");
+}
+
+// =================================
+// MAIN LOOP
+// =================================
+
+void loop() {
+  // 1. Check reset button (if GPIO 33 is LOW, turn system back ON)
+  if (digitalRead(RESET_BTN_PIN) == LOW) {
+    resetSystem();
+  }
+
+  // Check Bluetooth commands
+  checkBluetoothCommands();
+
+  // Handle mobile connection event
+  if (mobileJustConnected) {
+    mobileJustConnected = false;
+    sendAlert("UAP Safety System Online!");
+    sendAlert(
+      "ZMP1:" + String(currentVoltage0, 1) +
+      "V ZMP2:" + String(currentVoltage1, 1) +
+      "V State:" + currentState
+    );
+  }
+
+  // 2. If power is cut (OFF), stay OFF until the reset button is pressed
+  if (isSystemTripped) {
+    digitalWrite(RELAY_PIN, RELAY_OFF);   // Power cut (load/light stays OFF)
+    setOutputs(LOW, HIGH, LOW, LOW);      // Keep only Red LED ON as an indicator
+    digitalWrite(BUZZER_PIN, LOW);        // Turn buzzer OFF
+    currentState = "POWER CUT (OFF - PRESS RESET)";
+
+    if (deviceConnected && currentState != lastReportedState) {
+      sendAlert("ALERT: " + currentState);
+      lastReportedState = currentState;
+    }
+
+    Serial.println("Power Cut! System OFF. Press Reset on GPIO 33...");
+    delay(200);
+    return;
+  }
+
+  // 3. Read voltage sensors
+  currentVoltage0 = voltageSensor0.getRmsVoltage(); // ZMP1
+  currentVoltage1 = voltageSensor1.getRmsVoltage(); // ZMP2
+
+  bool bothLow = false;
+  bool isRedCondition = false;
+
+  // CASE 1: ZMP2 HIGH -> RED CONDITION (Buzzer sounds + power cut after 5 seconds)
+  if (currentVoltage1 >= HIGH_VOLTAGE_THRESHOLD) {
+    setOutputs(LOW, HIGH, HIGH, LOW); // Turn Red LED (PIN 21) ON
+    currentState = "RED ALERT (ZMP2 HIGH)";
+    isRedCondition = true;
+  }
+  // CASE 2: ZMP1 HIGH and ZMP2 LOW -> GREEN CONDITION (System stays ON)
+  else if (
+    currentVoltage0 >= HIGH_VOLTAGE_THRESHOLD &&
+    currentVoltage1 <= LOW_VOLTAGE_THRESHOLD
+  ) {
+    setOutputs(HIGH, LOW, LOW, LOW);  // Turn Green LED (PIN 18) ON
+    digitalWrite(RELAY_PIN, RELAY_ON); // Keep load/light ON
+    currentState = "GREEN (NORMAL ON)";
+  }
+  // CASE 3: Both sensors LOW -> Green LED OFF, blink Yellow LED only
+  else if (
+    currentVoltage0 <= LOW_VOLTAGE_THRESHOLD &&
+    currentVoltage1 <= LOW_VOLTAGE_THRESHOLD
+  ) {
+    setOutputs(LOW, LOW, LOW, LOW);   // Turn Green LED OFF
+    digitalWrite(RELAY_PIN, RELAY_ON); // Keep load/light ON
+    currentState = "BOTH LOW";
+    bothLow = true;
+  }
+  // Intermediate condition
+  else {
+    setOutputs(HIGH, LOW, LOW, LOW);  // Keep Green LED ON while power is active
+    digitalWrite(RELAY_PIN, RELAY_ON); // Keep load/light ON
+    currentState = "NORMAL RUNNING";
+  }
+
+  // 4. RED condition: Sound buzzer for 5 seconds, then automatically cut power (OFF)
+  if (isRedCondition) {
+    if (!redTimerActive) {
+      redTimerActive = true;
+      redStartTime = millis(); // Start 5-second timer
+    }
+
+    digitalWrite(BUZZER_PIN, HIGH); // Sound buzzer
+
+    // Cut power once 5 seconds have elapsed
+    if (millis() - redStartTime >= TRIP_DELAY) {
+      isSystemTripped = true;
+      digitalWrite(RELAY_PIN, RELAY_OFF); // Relay OFF (load/light turns OFF)
+      digitalWrite(BUZZER_PIN, LOW);    // Turn buzzer OFF
+      setOutputs(LOW, HIGH, LOW, LOW);  // Keep Red LED ON
+      sendAlert("CRITICAL: 5s Elapsed! Power Cut & System OFF!");
+    }
+  } else {
+    // Stop timer and buzzer if condition returns to normal before 5 seconds
+    if (redTimerActive) {
+      redTimerActive = false;
+      digitalWrite(BUZZER_PIN, LOW);
+    }
+  }
+
+  // Send mobile alert when system state changes
+  if (deviceConnected && currentState != lastReportedState) {
+    sendAlert("ALERT: " + currentState);
+    lastReportedState = currentState;
+  }
+
+  // Both LOW: 3-second beep (blink Yellow LED only with Green LED OFF)
+  if (bothLow && !isRedCondition) {
+    beepBothLow3Sec();
+  }
+
+  // Serial Monitor Output
+  Serial.print("ZMP1: ");
+  Serial.print(currentVoltage0);
+  Serial.print(" V | ZMP2: ");
+  Serial.print(currentVoltage1);
+  Serial.print(" V | State: ");
+  Serial.println(currentState);
+
+  delay(100);
+}
