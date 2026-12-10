@@ -36,3 +36,11 @@ This system uses two isolated **ZMPT101B** voltage sensors connected to an **ESP
 ## Authors & Supervision
 * **Authors:** Syed Nazmul Alam (22208026), Jahinur Hossain Bhuiyan (23108048), Fariha Akter (23108054), Shahriar Hossain Rijve (22208025)
 * **Supervisor:** Sakhawat Hossen Rakib, Assistant Professor, Department of EEE, University of Asia Pacific (UAP), Dhaka, Bangladesh
+## Prototype Image
+
+![System Prototype](2.jpeg)
+
+![Hardware View 1](WhatsApp%20Image%202026-12-10%20at%2019.38.19.jpeg)
+
+![Hardware View 2](WhatsApp%20Image%202026-12-10%20at%2019.38.20.jpeg)
+
